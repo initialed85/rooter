@@ -328,3 +328,22 @@ prefix rows are all `/v1/chat/completions`, models `qwen3.8-flash-next-iq3_xxs` 
 (8), unstamped on all 37, 26 `200` / 11 `499`, median prompt 16,085, spread over **24 distinct
 keys in 37 calls** — per-prompt identity, therefore neither stampable nor route-pinnable. Rooter's
 own probes appear as `h:probe-sush…`.
+
+## Where the crossover sits (same 57k prefix, same pod, six rungs)
+
+| rung | min from the write | touched since the write? | result |
+|---|---:|---|---|
+| ladder-b | 35.1 | untouched | **miss** — `computed=57166`, 132s cold prefill |
+| ladder-c | 22.3 | untouched | **hit** — `computed=31`, 491 tok/s |
+| ladder-d | 69.8 | re-read at 22.3 | **hit** — `computed=31`, via the **SSD** tier (`ssdHits 16→17`, `hotHits` unchanged) |
+| ladder-e | 30.9 | re-read at 22.3 | **miss** — `computed=57166`, 132s |
+| ladder-e28 | 33.1 | re-read at 22.3 | **miss** — `computed=57166`, 137s |
+| ladder-f18 | 21.0 (18.7 at lookup) | untouched | **hit** — `computed=31`, via the **hot** tier (`hotHits 1516→1517`) |
+
+A 57k prefix stays warm in the hot tier for at least **18.7–22.3 min** with nothing touching it, under real fleet pressure, and is gone by **30.9 min**. Re-reading does not buy survival: the same key hit at 22.3, hit again at 69.8 — but that 69.8 hit came off **SSD**, not from the hot prefix cache — and missed at 30.9 and 33.1 in between. The hot tier drops large prefixes somewhere in the 22–31 min band; a re-read only earns a slower second life off disk.
+
+## What that means for a warm loop
+
+Pi's warm delay is `min(ttl × 0.9, ttl − 10s)`, so `promptCache.short: 1200` warms at **18 min** and `short: 1800` at **27 min**. Measured untouched residency is 18.7 min at lookup (21.0 logged) and 22.3 logged, so **18 min is the only warm point that lands inside the window**. 27 min sits past the hot-tier band *and*, per pi-bot's fleet window (largest agent→agent gap 21.6 min, zero gaps over 27 min), is never reached by a real request, so the 1800s setting claims a lifetime nothing can use. `short: 1200` is the better value — with the caveat that it is a measured edge, not a safety margin: 18.7 min hit, 30.9 min miss.
+
+Age convention, because it changes what the numbers mean: `age_from_write` is **read completion − write completion** — `prefix-ttl-attempt.sh` passes `$((t1-ANCHOR))` with `t1` taken *after* the call returns. ladder-f18's `age_from_write=21.0min` means the read *ended* 21.0 min after the 13:43:32Z write completed; rooter admitted it at 14:02:13Z, **18.7 min** after the write. Subtract a rung's wall to get the age at lookup: ladder-f18 18.7, ladder-e 28.7, ladder-e28 30.8, ladder-b 32.9. On lookup terms the bracket is **warm at ≤ ~20 min, cold at ≥ 28.7 min** — that is the residency claim, and an 18-minute warm sits inside it with a couple of minutes spare.
