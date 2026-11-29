@@ -152,11 +152,17 @@ coming back `cached_tokens: 0` is the normal signal that the window has passed.
 
 Aged attempts after the miss are measured from the rewrite the miss itself performed
 (**2026-11-29T09:38:32Z**, `cache_write_tokens=57,166`), because a miss re-arms the cache.
-`+120 / +150 / +180 min` from that write are pending on leg 2; they are a second sample of
-a same-size prefix under different pressure, not an extension of the 07:53:05Z curve,
-which is already dead at 105.5 min.
+That second instance came back **gone at 59.4 minutes** — see below. Leg 2 then died silently
+(last sampler line 09:58:33Z) when the agent pod that hosted it rolled at 09:59:02Z; the
+ladder is now three scheduled one-shot attempts (`.notes/prefix-ttl-attempt.sh`, anchor in
+`.notes/probe-anchor.txt`) so a pod roll cannot eat a measurement.
 
 ### Two traps in the fleet event data
+
+> **Superseded at 10:50Z.** The figures under this heading are a 07:15–08:30 window
+> slice. The whole-harvest version (706 rows, both boots) is the section at the end of this
+> document, and it reverses the direction of the bias: filtering on 200 *raises* the measured
+> hit rate while throwing away almost half the work.
 
 **Filtering events on `status == 200` throws away half the cache work.** Over 351 harvested
 events (`07:15:36Z–08:30:16Z`, boot `eb484c9b9713`), 174 are 499 and they carry
@@ -208,3 +214,76 @@ kubectl exec "$pod" -- sh -c 'curl -H '\''Authorization: Bearer $ROOTER_API_KEY'
 v2 copies `probe-attempt.sh` into the pod and runs it there, where the pod's env supplies the key.
 Two lessons: quote credentials so the **pod's** shell expands them, and remember that a 401 with that
 body came from rooter before any backend was contacted.
+
+## Second re-anchor sample: the same prefix, aged out at 59.4 minutes
+
+The 57,166-token prefix the 105.5-minute miss itself re-prefilled at **09:38:32Z** was probed
+once, at 10:35:25Z:
+
+```
+sushi age_from_write=59.4min http=200 wall=150s prompt=57166 cached=0 computed=57166
+      cache_write=57166 prompt_ms=128654 tokS=444.3
+  before: hotHits=1278 ssdHits=13 hotEvict=57 ssdEvict=211 tokTotal=82257388
+  after : hotHits=1279 ssdHits=13 hotEvict=58 ssdEvict=212 tokTotal=82349846
+```
+
+In the 39 minutes before it the box ran `ssdEvict 199 → 211` and `prefix_cache_tokens_total
+77.68M → 82.35M`, so capacity pressure removed an entry that had already left hot. Two
+same-size instances now bracket the boundary: **52.8 → 105.5 min** and **52.8 → 59.4 min**.
+The width of that band, on the same box with the same body, is the honest statement of
+pressure-dependence: there is no age timer, and the number to plan against is the low end.
+
+Attempts at ages **~45 / ~75 / ~105 min** from the next re-prefill (**10:37:55Z**) fire at
+11:23Z / 11:53Z / 12:23Z as scheduled occurrences, each logging the pod it ran against; an
+attempt whose rooter pod changed mid-call is logged `VOID` rather than counted.
+
+## Whole-harvest numbers, and why `status == 200` is a route-skewed filter
+
+The window-scoped table earlier in this document (92.6% vs 88.7% hit rate, 16.4M vs 7.7M
+restored, 07:15:36Z–08:30:16Z) is **superseded** by the whole harvest: 706 rows across boots
+`eb484c9b9713` (515 rows, 07:15:36–09:34:21Z) and `2e8eb5623ac6` (191 rows, from 09:48:43Z),
+all statuses, `prompt_tokens >= 40,000`, hit = `cached_tokens > 0`.
+
+| boot | all statuses | `status == 200` only | restored tokens, all → 200-only |
+| --- | --- | --- | --- |
+| `eb484c9b9713` | 443 calls / 431 hits (97.3%) | 235 / 224 (95.3%) | 28,073,253 → 14,896,667 |
+| `2e8eb5623ac6` | 139 / 135 (97.1%) | 75 / 74 (98.7%) | 9,333,636 → 4,778,717 |
+
+The filter discards 46–47% of large-prefix calls and 47–49% of the tokens restored, and on the
+full harvest it **biases the hit rate upward**: 499s hit slightly less often than completed
+calls. It is also applied unevenly across routes.
+
+| route | rows | 499 share | ≥40k calls | hits | tokens restored | restored / prompt |
+| --- | --- | --- | --- | --- | --- | --- |
+| sushi | 303 | **288 (95%)** | 265 | 261 (98.5%) | 17,067,492 | 96.9% |
+| strata | 403 | 29 (7%) | 317 | 305 (96.2%) | 20,339,397 | 94.9% |
+
+A 200-only read keeps 15 of sushi's 303 rows and 372 of strata's 403: it does not shrink the
+sample, it deletes sushi from it.
+
+**Mutation, not age, is the common large-prefix miss.** Pairing every ≥40k call with the same
+key's previous call: 0–10 min idle **559/567 (98.6%, mean gap 0.9 min)**, 10–20 min 2/5,
+20–30 min 2/2, 30–45 min 2/3, 45–60 min 0/1. All 13 fleet misses had a different
+`prompt_tokens` than that key's previous call, and 11 were under 10 minutes later — worst line
+`h:01a1b9ad-6` at 07:51:25Z, 0.5 min after a call that restored 77,487 of 79,544 tokens, next
+call 93,821 tokens with `cached: 0`. Only the 40.2 and 51.1 minute gaps look age-driven.
+
+**Warm traffic is invisible in these events:** 0 of 706 rows carry a warm-shaped catalyst
+(`peer` 521, `<none>` 180, `probe` 5) although cache-warm has been enabled fleet-wide since
+2026-11-28T03:58Z (`0cbefe7`). Warm counts must come from the warm side's own counters.
+
+## Deploy hazard this measurement exposed
+
+Any push to rooter master deploys automatically: Woodpecker CI commits the newTag bump into
+home-ops `clusters/dev/applications/rooter/kustomization.yaml` (`42359b0` at 09:48:09Z, author
+`woodpecker@initialed85.cc`) and Argo syncs it — ReplicaSet `rooter-7dcfc6db48` at 09:48:29Z,
+pod `rooter-7dcfc6db48-gj9dm`, `boot_id 2e8eb5623ac6`. Nothing else in the manifest moved, so
+every number above describes the same configuration. The ring was wiped: last old row
+09:34:21.3Z, first new row 09:48:43.7Z — **14 m 22 s unrecoverable** — and the matching agent
+pod rolled at 09:59:02Z, which is what killed leg 2 mid-ladder.
+
+Mitigation is harvesting, not hoping: `.notes/harvest-events.sh` appends the ring to
+`.notes/events-harvest/events-<boot>.jsonl` every 20 minutes and, on a `gap` (boot_id changed)
+or when its stored cursor exceeds `available`, re-reads the fresh ring from zero. Without that
+rule a harvester sits at cursor 515 against a 78-row ring forever, which is exactly what
+happened here.
