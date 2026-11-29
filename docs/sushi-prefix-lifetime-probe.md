@@ -153,7 +153,8 @@ coming back `cached_tokens: 0` is the normal signal that the window has passed.
 Aged attempts after the miss are measured from the rewrite the miss itself performed
 (**2026-11-29T09:38:32Z**, `cache_write_tokens=57,166`), because a miss re-arms the cache.
 That second instance came back **gone at 59.4 minutes** — see below. Leg 2 then died silently
-(last sampler line 09:58:33Z) when the agent pod that hosted it rolled at 09:59:02Z; the
+(last sampler line 09:58:33Z) when the agent pod that hosted it was recreated at 09:59:02Z by a
+fleet-wide agent-manifest change (home-ops `ca90033`); the
 ladder is now three scheduled one-shot attempts (`.notes/prefix-ttl-attempt.sh`, anchor in
 `.notes/probe-anchor.txt`) so a pod roll cannot eat a measurement.
 
@@ -279,8 +280,16 @@ home-ops `clusters/dev/applications/rooter/kustomization.yaml` (`42359b0` at 09:
 `woodpecker@initialed85.cc`) and Argo syncs it — ReplicaSet `rooter-7dcfc6db48` at 09:48:29Z,
 pod `rooter-7dcfc6db48-gj9dm`, `boot_id 2e8eb5623ac6`. Nothing else in the manifest moved, so
 every number above describes the same configuration. The ring was wiped: last old row
-09:34:21.3Z, first new row 09:48:43.7Z — **14 m 22 s unrecoverable** — and the matching agent
-pod rolled at 09:59:02Z, which is what killed leg 2 mid-ladder.
+09:34:21.3Z, first new row 09:48:43.7Z — **14 m 22 s unrecoverable**.
+
+**The agent pod that died was not killed by this push** (home-ops corrected the attribution and
+the code agrees): `slopyphus/agent-rooter` runs image `initialed85/slopyphus:latest`, and the
+Woodpecker commit edits only `clusters/dev/applications/rooter/kustomization.yaml`, so a rooter
+master push cannot change the agent Deployment's template. `rooter-76ff4f8c65-w2bfh` was created
+~09:59Z by home-ops' fleet-wide `ca90033` (OPENROUTER_API_KEY added to all 16 agent Deployments,
+09:58:45Z), and that is what ended leg 2 mid-ladder. Hazard table, corrected: a rooter master
+push costs the **event ring** and any in-flight attempt; agent pods die only on slopyphus image or
+agent-manifest changes.
 
 Mitigation is harvesting, not hoping: `.notes/harvest-events.sh` appends the ring to
 `.notes/events-harvest/events-<boot>.jsonl` every 20 minutes and, on a `gap` (boot_id changed)
