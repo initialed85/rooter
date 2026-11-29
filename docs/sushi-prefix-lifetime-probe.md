@@ -287,3 +287,35 @@ Mitigation is harvesting, not hoping: `.notes/harvest-events.sh` appends the rin
 or when its stored cursor exceeds `available`, re-reads the fresh ring from zero. Without that
 rule a harvester sits at cursor 515 against a 78-row ring forever, which is exactly what
 happened here.
+
+## What the 499s are, and what `key_source` can and cannot say
+
+**Rooter never produced a 499.** Its only generation deadline is `-request-timeout` (default `0`;
+the live container args are `-listen`, `-api-key`, two `-backend`s, `-renamed icarus=sushi` and the
+metrics listener), and a fired deadline maps to **504** (`statusForError` default branch). Of 706
+harvested rows: 387 `200`, 317 `499`, 1 `503` (this document's strata SIGABRT), 1 `404`, **zero
+`504`**. 499 is set only through `statusAborted` / `http.ErrAbortHandler` in `settle`, i.e. client
+context cancellation.
+
+Split by signature rather than by status: **97 of 306 same-key 499 pairs had the next request
+start while the aborted call was still running** (a caller cancelling its own run — pi's
+`clearRun → controller.abort()` shape), 209 closed with no concurrent follow-up, 11 had no next
+request. Durations are uncensored: p10 11 s, p50 47 s, p90 259 s, max 615 s, 24 rows over 300 s.
+281 of 288 sushi 499s had already produced content and sushi 499 `prefill_ms` is p50 4.6 s /
+p90 15.6 s / max 443 s, so most closes happen during decode, not prefill; `finish_reason` is
+absent on all 288 because the stream died before the terminal chunk.
+
+**Δprompt_tokens does not separate misses from hits.** 13 misses: 91 … 69,490 (median 3,179;
+38.5% under 2,000). 566 hits: median 1,103, p10 −5,078, p90 11,586, max 83,078 (58.5% under
+2,000). Hits jump further than misses routinely, so mutation magnitude is not a gate on its own —
+the caller knowing it rewrote the prompt head is, and `cached_tokens == 0` on a large prefix
+confirms it.
+
+**`key_source` is code-fixed** (`key.go:65–83`, `170–193`): `header` → `h:<value>` and the only
+source that can emit `h:`; `field` → `b:<field>:<value>`; `prefix` → fallback with neither,
+`p:` + hash(model + system blocks + first message), or hash of the whole body when the JSON scan
+failed; `none` → nothing (1 row). So `h:` + `prefix` cannot exist in rooter output. The 37
+prefix rows are all `/v1/chat/completions`, models `qwen3.8-flash-next-iq3_xxs` (29) and `auto`
+(8), unstamped on all 37, 26 `200` / 11 `499`, median prompt 16,085, spread over **24 distinct
+keys in 37 calls** — per-prompt identity, therefore neither stampable nor route-pinnable. Rooter's
+own probes appear as `h:probe-sush…`.
