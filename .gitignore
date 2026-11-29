@@ -4,3 +4,7 @@
 tmp/
 .pi/auto-resume.json
 .pi/schedule/locks
+
+# measurement scratch: harvested event rings, probe bodies and driver scripts that
+# read box credentials from the pod env. The durable record is docs/sushi-prefix-lifetime-probe.md.
+/.notes/
