@@ -258,6 +258,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.slotted++
 		r.mu.Unlock()
 	}
+	// The before-sample must happen before the wait: everything the pressure
+	// headers say about *other* requests happens during that wait.
+	var admitsBefore map[string]int64
+	if slot {
+		admitsBefore = r.pool.AdmissionsSnapshot()
+	}
 	held, out, err := r.pool.Acquire(ctx, opts)
 	if slot {
 		r.mu.Lock()
@@ -285,6 +291,13 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	// What the box was carrying the moment it admitted us, read before this
+	// request's own body is noted on it so neither number counts the asker.
+	pressureInflight, pressureAhead := 0, int64(0)
+	if slot {
+		pressureInflight, pressureAhead = r.pool.PressureAt(held, admitsBefore)
+	}
+
 	r.mu.Lock()
 	r.inflight++
 	r.mu.Unlock()
@@ -298,6 +311,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// before the backend is even asked: the identity a client needs in order to
 	// render a footer while the tokens are still arriving.
 	rec := r.newCallRecord(req, info, r.nextID())
+	rec.PressureInflight = pressureInflight
+	rec.PressureQueueAhead = int(pressureAhead)
 	rec.Stream = streamRequested(body)
 	rec.Kind = routeKind(slot, out)
 	rec.WaitMs = float64(out.Waited) / float64(time.Millisecond)

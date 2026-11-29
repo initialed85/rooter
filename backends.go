@@ -38,6 +38,12 @@ type Backend struct {
 	Errors      int64
 	TotalWait   time.Duration
 
+	// Admissions counts every handoff rooter made to this backend. A counter and
+	// not a gauge because the useful question is about a window, not an instant:
+	// how many requests did this box serve while I was waiting for a slot on it.
+	// That is a difference between two samples, and no gauge answers it.
+	Admissions int64
+
 	// Load, as opposed to health. Health says a box answers probes; load says what
 	// it is holding right now and how fast it has been turning fresh prompt tokens
 	// into a first byte. Both are needed before a caller commits a big request: a

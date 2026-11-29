@@ -44,6 +44,12 @@ const (
 	hdrPrefillTokS      = "X-Rooter-Prefill-Tok-S"
 	hdrDecodeTokS       = "X-Rooter-Decode-Tok-S"
 	hdrCacheHitRate     = "X-Rooter-Cache-Hit-Rate"
+
+	// The pressure pair: rooter's account of what the backend it chose was already
+	// doing at the moment it admitted this request. Pool.PressureAt carries the
+	// definition and the caveat about what "ahead" does not mean, in one place.
+	hdrPressureInflight   = "X-Rooter-Pressure-Inflight"
+	hdrPressureQueueAhead = "X-Rooter-Pressure-Queue-Ahead"
 )
 
 // hdrTurnCatalyst is the one header in this file that a client sends to rooter
@@ -125,6 +131,17 @@ type callRecord struct {
 	WaitMs  float64 `json:"wait_ms"`
 	TTFTMs  float64 `json:"ttft_ms"`
 	TotalMs float64 `json:"total_ms"`
+	// PressureInflight is how many bodies the backend was already serving when it
+	// admitted this call. PressureQueueAhead is how many calls it was handed to
+	// other requests while this one waited for a slot.
+	//
+	// Sampled at admission, the only moment either is worth knowing: by the time
+	// the response tail is written the box has moved on. Kept on the record as
+	// well as sent as headers because a caller that hung up mid-stream never sees
+	// the headers, and that is exactly the row a warm-then-abort decision needs.
+	// Neither has omitempty: a zero is an answer.
+	PressureInflight   int `json:"pressure_inflight"`
+	PressureQueueAhead int `json:"pressure_queue_ahead"`
 	// FirstContentMs is when the client received a character to read, on a stream.
 	// It is not a refinement of ttft_ms, it is a different quantity: ttft_ms is the
 	// first byte, and a runner that opens its stream with an empty delta answers
@@ -572,6 +589,10 @@ func setMetaHeaders(h http.Header, rec *callRecord) {
 	}
 	h.Set(hdrRoute, rec.Kind)
 	h.Set(hdrWaitMs, strconv.FormatFloat(rec.WaitMs, 'f', 3, 64))
+	// Zeros included: "nothing was ahead of you" is a useful answer, and an absent
+	// header cannot be told apart from a rooter that does not know.
+	h.Set(hdrPressureInflight, strconv.Itoa(rec.PressureInflight))
+	h.Set(hdrPressureQueueAhead, strconv.Itoa(rec.PressureQueueAhead))
 	if rec.Stream {
 		h.Set(hdrStreamed, "1")
 	}

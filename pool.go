@@ -313,6 +313,7 @@ func (p *Pool) Acquire(ctx context.Context, o SelectOpts) (*Backend, Outcome, er
 func (p *Pool) touch(b *Backend, waited time.Duration) {
 	p.mu.Lock()
 	b.Requests++
+	b.Admissions++
 	b.LastUsed = time.Now()
 	b.TotalWait += waited
 	p.mu.Unlock()
@@ -1082,4 +1083,45 @@ func snippet(b []byte) string {
 		return s[:120] + "..."
 	}
 	return s
+}
+
+// AdmissionsSnapshot reads every backend's admission counter. A caller about to
+// wait for a slot takes one of these *before* it waits, because after it has been
+// admitted the counters have already moved and the question is unanswerable.
+func (p *Pool) AdmissionsSnapshot() map[string]int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]int64, len(p.backends))
+	for _, b := range p.backends {
+		out[b.Name] = b.Admissions
+	}
+	return out
+}
+
+// PressureAt reports what a backend looked like at the instant it admitted a
+// request, measured against the snapshot the caller took before waiting.
+//
+// inflight is how many bodies that box was already holding when it let this one
+// in: the work the caller is behind. ahead is how many requests that box was
+// handed while the caller was waiting for a slot.
+//
+// "ahead" needs its caveat: rooter has no queue and no FIFO order, a waiter wakes
+// when a slot opens and the first to claim it wins. So ahead is not a position in
+// a line, and a zero does not mean the box was empty - only that nobody overtook
+// you while you waited. len(inflight) is what says whether work was resident.
+//
+// Both are read before the caller notes its own body on the backend, so neither
+// counts the asker.
+func (p *Pool) PressureAt(b *Backend, before map[string]int64) (inflight int, ahead int64) {
+	if b == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inflight = len(b.inFlight)
+	ahead = b.Admissions - before[b.Name] - 1
+	if ahead < 0 {
+		ahead = 0
+	}
+	return inflight, ahead
 }
