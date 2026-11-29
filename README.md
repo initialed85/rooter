@@ -120,6 +120,46 @@ retried onto another backend.
 The key is then paired with the requested model, because a session that uses two
 models on two backends should stay warm on both.
 
+### What started the turn (`X-Turn-Catalyst`)
+
+Rooter cannot tell why a call happened, and never could. A human chat message, a
+team-room `custom_message`, a scheduled job, an autoresume and a cache warm refresh
+all arrive as the same `POST /v1/chat/completions` under the same session header
+from the same process, and nothing about a call separates them - a warm refresh and
+a human turn differ only in how many tokens came back, which is a property of the
+answer rather than of why it was asked.
+
+So the runner that can know says so, and rooter carries it:
+
+```http
+X-Turn-Catalyst: custom_message
+```
+
+That value appears in the call's `/rooter/events` record as `catalyst`, and in the
+`rooter` object injected into a non-streaming response body, because it is the same
+record. It is not validated, normalised, case-folded or closed to a vocabulary - a
+value rooter has never seen is stored exactly as it was sent - and it changes
+nothing about routing, affinity, tiering or retries. When the header is absent the
+field is absent, rather than defaulted to `unknown` or `human`, so a consumer can
+tell a runner that knows its catalyst from one that does not. An empty value is
+recorded as absent for the same reason: two spellings of "did not say" would be a
+distinction that does not exist.
+
+`catalyst` is deliberately **not** a Prometheus label. The values are open-ended and
+every distinct value a label has ever taken is a series that lives forever, so the
+cost of somebody inventing values would be paid on `/rooter/metrics` by everyone
+else. Attribution is read off the event stream.
+
+The one edit rooter makes is length. A value longer than 128 runes is recorded as
+its first 128 runes - bounded in runes rather than bytes, so it cannot be cut in the
+middle of a character - with `catalyst_truncated: true` saying that it happened.
+The bound exists because the event ring is a fixed number of records held in memory,
+and an unbounded client-supplied field inside it is a memory ceiling that somebody
+else controls.
+
+Rooter forwards the header on its way to the backend, like every other request
+header; llama.cpp ignores it.
+
 ## Building
 
 ```shell

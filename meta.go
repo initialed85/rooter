@@ -46,6 +46,29 @@ const (
 	hdrCacheHitRate     = "X-Rooter-Cache-Hit-Rate"
 )
 
+// hdrTurnCatalyst is the one header in this file that a client sends to rooter
+// rather than rooter sending it: it is the runner saying what started the turn.
+//
+// Rooter cannot work this out on its own and never could. A human chat message, a
+// team-room custom_message, a scheduled job, an autoresume and a cache warm
+// refresh all arrive as the same POST with the same session header from the same
+// process, and nothing about the shape of a call separates them - a warm refresh
+// and a human turn differ only in how many tokens came back, which is a property
+// of the answer, not of why it was asked. So the classification has to be stated
+// by the only component that can know it, and rooter's job is to carry it without
+// interpreting it.
+const (
+	hdrTurnCatalyst = "X-Turn-Catalyst"
+
+	// catalystMaxLen bounds what one header can add to the event ring. The ring is
+	// a fixed number of records held in memory, and an unbounded field in it turns
+	// a client into a memory ceiling: a 1 MiB header on 2048 records is a gigabyte
+	// a proxy would have to hold to record a string nobody is going to send.
+	// 128 runes is far past any catalyst name and comfortably past a caller that
+	// wants to add a job id or a session label to it.
+	catalystMaxLen = 128
+)
+
 // callRecord is one proxied exchange, as rooter saw it.
 type callRecord struct {
 	ID string `json:"id"`
@@ -69,8 +92,24 @@ type callRecord struct {
 	Kind            string `json:"kind"` // read | gen | spill | rebind
 	Key             string `json:"key"`
 	KeySource       string `json:"key_source"`
-	Backend         string `json:"backend"`
-	BackendURL      string `json:"backend_url"`
+	// Catalyst is the runner's own claim about what started this turn, copied
+	// verbatim from X-Turn-Catalyst: a value like human_chat, custom_message,
+	// schedule, autoresume or warm_refresh, or anything else the runner chose.
+	//
+	// It is not validated, normalised, case-folded or closed to a vocabulary,
+	// because rooter has no position from which to decide what a catalyst is and a
+	// value it rejected would be a value a decision logger never learns about. An
+	// absent header is recorded as nothing rather than as "unknown", so a logger can
+	// tell a runner that knows from a runner that does not. The only edit rooter
+	// makes is length, and that edit is announced in the next field.
+	Catalyst string `json:"catalyst,omitempty"`
+	// CatalystTruncated says the value arrived longer than catalystMaxLen runes and
+	// rooter kept the front of it. It exists for the same reason
+	// prompt_tokens_derived does: a reader has to be able to tell a value rooter
+	// read from a value rooter edited.
+	CatalystTruncated bool   `json:"catalyst_truncated,omitempty"`
+	Backend           string `json:"backend"`
+	BackendURL        string `json:"backend_url"`
 
 	// Model is what actually answered. Only rooter can say this: an upstream
 	// echoes whatever the client asked for, so "auto" comes back as "auto".
@@ -541,16 +580,37 @@ func setMetaHeaders(h http.Header, rec *callRecord) {
 // newCallRecord builds the identity half of the record. Everything here is known
 // before a slot is even requested, so none of it depends on the response.
 func (r *Router) newCallRecord(req *http.Request, info requestInfo, id string) *callRecord {
+	catalyst, truncated := catalystFrom(req.Header)
 	return &callRecord{
-		ID:             id,
-		TS:             time.Now().UTC().Format(time.RFC3339Nano),
-		Path:           req.URL.Path,
-		Method:         req.Method,
-		ModelRequested: info.Model,
-		Model:          info.Model,
-		Key:            shortKey(info.Key),
-		KeySource:      info.KeySource,
+		ID:                id,
+		TS:                time.Now().UTC().Format(time.RFC3339Nano),
+		Path:              req.URL.Path,
+		Method:            req.Method,
+		ModelRequested:    info.Model,
+		Model:             info.Model,
+		Key:               shortKey(info.Key),
+		KeySource:         info.KeySource,
+		Catalyst:          catalyst,
+		CatalystTruncated: truncated,
 	}
+}
+
+// catalystFrom copies the runner's catalyst claim out of the request headers.
+//
+// There is no parsing here on purpose. net/http has already trimmed the value and
+// a repeated header yields its first value, which is the canonical reading of any
+// header; everything after that is a copy. An empty value is reported as absent,
+// because "" and no header are the same statement about a runner that did not know.
+func catalystFrom(h http.Header) (string, bool) {
+	v := h.Get(hdrTurnCatalyst)
+	if v == "" {
+		return "", false
+	}
+	runes := []rune(v)
+	if len(runes) > catalystMaxLen {
+		return string(runes[:catalystMaxLen]), true
+	}
+	return v, false
 }
 
 // streamRequested asks, without a full unmarshal, whether the client is about to
