@@ -325,7 +325,10 @@ func (r *Router) observeCall(rec *callRecord) {
 	if r.cfg.NoMeta && r.cfg.Quiet {
 		return
 	}
-	r.events.push(rec)
+	seq := r.events.push(rec)
+	if r.sink != nil {
+		r.sink.submit(sinkLine{Seq: seq, BootID: r.bootID, Rec: rec})
+	}
 	r.models.observe(rec)
 }
 
@@ -385,6 +388,7 @@ func (r *Router) eventsJSON(w http.ResponseWriter, req *http.Request) {
 		Available: r.events.len(),
 		BootID:    r.bootID,
 		Events:    out,
+		Sink:      r.sinkStatus(),
 	})
 }
 
@@ -398,6 +402,10 @@ type eventsPage struct {
 	Available int           `json:"available"`
 	BootID    string        `json:"boot_id"`
 	Events    []*callRecord `json:"events"`
+	// Sink is the durable log's own state, reported where the ring's consumers
+	// already look. Nil when there is no sink, so the field disappears rather than
+	// appearing as a hollow object.
+	Sink map[string]any `json:"sink,omitempty"`
 }
 
 // fmtMs keeps the text metrics readable without inventing a unit nobody asked for.
@@ -628,3 +636,12 @@ func (m *modelStats) summary() []map[string]any {
 
 func round1(f float64) float64 { return math.Round(f*10) / 10 }
 func round3(f float64) float64 { return math.Round(f*1000) / 1000 }
+
+// sinkStatus answers for a Router that may or may not have a durable log, so the
+// events page never has to know which it is looking at.
+func (r *Router) sinkStatus() map[string]any {
+	if r.sink == nil {
+		return nil
+	}
+	return r.sink.status()
+}

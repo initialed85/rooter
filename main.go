@@ -45,7 +45,11 @@ type Config struct {
 	NoMeta         bool
 	MetaTail       int
 	EventRing      int
-	Version        bool
+	// EventsDir, when set, gets one JSONL line per finished call so the record
+	// outlives the process; empty means the memory ring is the only copy.
+	EventsDir   string
+	EventsMaxMB int64
+	Version     bool
 }
 
 // defaultFreePaths never occupy a concurrency slot (matched as a suffix).
@@ -113,6 +117,13 @@ publish rooter on a routable address; the backends' own tokens stay in here.
 with no key, so a scraper does not have to hold the front-door key: a scrape that
 must be re-fed a rotating secret is a scrape that breaks twice. Only the metrics
 path answers there, which is why that port can be left off the ingress entirely.
+
+-events-dir makes the per-call record durable: every finished call is appended as
+one JSON line carrying exactly what /rooter/events would have served, and whole
+oldest files are deleted past -events-max-mb. Without it the record lives in
+memory and a restart is a silent gap - which is how a 2026-11-29 pod roll lost the
+rows of an in-flight measurement. Writes happen on their own goroutine, so a slow
+volume costs a counted drop, never a request.
 `)
 	}
 	fs.StringVar(&c.Listen, "listen", ":8089", "address for rooter to listen on")
@@ -139,6 +150,8 @@ path answers there, which is why that port can be left off the ingress entirely.
 	fs.BoolVar(&c.NoMeta, "no-meta", false, "emit no X-Rooter-* headers, add no rooter object to responses, and do not read response tails")
 	fs.IntVar(&c.MetaTail, "meta-tail", 16384, "how many trailing bytes of a response rooter keeps in order to read usage and timings from")
 	fs.IntVar(&c.EventRing, "event-ring", 2048, "how many recent calls /rooter/events keeps in memory; 0 keeps the default")
+	fs.StringVar(&c.EventsDir, "events-dir", "", "append one JSONL line per finished call here so events survive a restart (empty = the memory ring is the only copy)")
+	fs.Int64Var(&c.EventsMaxMB, "events-max-mb", 900, "cap on the -events-dir log in MiB; whole oldest files are deleted past it")
 	fs.BoolVar(&c.XForwarded, "xff", false, "let X-Forwarded-For be added to upstream requests")
 	fs.BoolVar(&c.Verbose, "verbose", false, "log retries, queue detail and more")
 	fs.BoolVar(&c.Quiet, "quiet", false, "only log requests that failed")
@@ -254,12 +267,19 @@ func main() {
 		if metricsSrv != nil {
 			metricsSrv.Close()
 		}
+		// Last, and on a deadline: the queued calls are worth writing down, but
+		// not worth staying alive for once nothing can be served any more.
+		router.closeSink(5 * time.Second)
 	}()
 	names := make([]string, 0, len(backends))
 	for _, b := range backends {
 		names = append(names, fmt.Sprintf("%s(%d)", b.Name, b.Concurrency))
 	}
 	logger.Printf("listening on %s -> %s", ln.Addr(), strings.Join(names, " "))
+	if router.sink != nil {
+		logger.Printf("calls recorded durably in %s, one file per %d MiB, directory capped at %d MiB",
+			cfg.EventsDir, cfg.EventsMaxMB/4, cfg.EventsMaxMB)
+	}
 	if metricsLn != nil {
 		logger.Printf("metrics without a key on %s - only /rooter/metrics answers there; keep it off the ingress",
 			metricsLn.Addr())

@@ -33,6 +33,7 @@ type Router struct {
 	// internally locked, so they sit outside Router.mu.
 	events *eventRing
 	models *modelStats
+	sink   *eventSink // durable JSONL copy of the ring; nil unless -events-dir
 
 	mu        sync.Mutex
 	total     int64
@@ -67,6 +68,17 @@ func NewRouter(p *Pool, s *SessionStore, cfg *Config, logger *log.Logger) *Route
 	}
 	if !cfg.NoMeta && cfg.MetaTail <= 0 {
 		cfg.MetaTail = 16384
+	}
+	if cfg.EventsDir != "" {
+		// A sink that cannot start is a degraded router, not a broken one: the ring
+		// still answers, so say it plainly and carry on serving rather than refusing
+		// to start over a volume.
+		sink, err := newEventSink(cfg.EventsDir, cfg.EventsMaxMB<<20, r.bootID, logger)
+		if err != nil {
+			logger.Printf("WARNING: events sink disabled (%v); /rooter/events stays the only copy", err)
+		} else {
+			r.sink = sink
+		}
 	}
 	var tr http.RoundTripper = &http.Transport{
 		// Never transparently negotiate gzip: it would buffer and inflate
