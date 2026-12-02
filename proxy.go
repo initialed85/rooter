@@ -453,6 +453,24 @@ type attempt struct {
 
 // dispatch runs the request against *hold, retrying onto another backend when
 // the current one failed before a single response byte reached the client.
+// rewriteMetaBody makes a replayable request acceptable to a backend that
+// validates model names. Meta names remain in info and the record; only the
+// outbound body is changed, and it is changed separately for every attempt so
+// a retry onto a different box gets that box's own model id.
+func (r *Router) rewriteMetaBody(info requestInfo, b *Backend, body []byte, partial bool, contentType string) []byte {
+	if !r.pool.IsMetaModel(info.Model) || partial || len(body) == 0 || !isJSONContent(contentType) {
+		return body
+	}
+	model := r.pool.DefaultModel(b)
+	if model == "" {
+		return body
+	}
+	if rewritten, ok := rewriteModelField(body, model); ok {
+		return rewritten
+	}
+	return body
+}
+
 func (r *Router) dispatch(ctx context.Context, w *replyWriter, req *http.Request, hold **Backend, body []byte, partial bool, info requestInfo, out *Outcome, slot bool, rec *callRecord) attempt {
 	maxAttempts := r.cfg.Retries + 1
 	if partial {
@@ -466,7 +484,8 @@ func (r *Router) dispatch(ctx context.Context, w *replyWriter, req *http.Request
 		tried[b.Name] = true
 		rec.Backend = b.Name
 		rec.BackendURL = b.Base.String()
-		res = r.roundTrip(ctx, w, req, b, body, partial, rec)
+		attemptBody := r.rewriteMetaBody(info, b, body, partial, req.Header.Get("Content-Type"))
+		res = r.roundTrip(ctx, w, req, b, attemptBody, partial, rec)
 		if res.err == nil || res.wrote {
 			return res
 		}

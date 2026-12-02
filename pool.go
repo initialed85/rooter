@@ -108,6 +108,24 @@ func (p *Pool) MetaNames() []string {
 	return out
 }
 
+// IsMetaModel reports whether a requested name means "whichever backend".
+// The set is fixed at pool construction, so the read is safe without taking
+// Pool.mu; callers use it on the request path while another goroutine polls.
+func (p *Pool) IsMetaModel(model string) bool {
+	return p.meta[normalizeModel(model)]
+}
+
+// DefaultModel returns the model a backend currently advertises first in its
+// /models response. The lock matters because health polling refreshes it.
+func (p *Pool) DefaultModel(b *Backend) string {
+	if b == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return b.DefaultModel
+}
+
 // Backends returns the live backend values. The slice is a copy; the Backends
 // themselves are still guarded by Pool.mu, so a caller that wants to *read* their
 // state should go through Stats or SnapshotJSON rather than marshalling these.

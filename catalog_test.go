@@ -294,3 +294,34 @@ func keys(m map[string]bool) []string {
 	}
 	return out
 }
+
+func TestMetaModelBodyRewriteUsesSelectedBackendModel(t *testing.T) {
+	a := newFake(t, "left", "left-model", "")
+	b := newFake(t, "right", "right-model", "")
+	e := newEnv(t, []string{"left=" + a.url(), "right=" + b.url()}, nil)
+	e.pool.CheckAll()
+	left := e.pool.Lookup("left")
+	right := e.pool.Lookup("right")
+	if left == nil || right == nil {
+		t.Fatal("test backends not found")
+	}
+	body := []byte(`{"model":"auto","messages":[]}`)
+	info := requestInfo{Model: "auto"}
+	leftBody := e.router.rewriteMetaBody(info, left, body, false, "application/json")
+	rightBody := e.router.rewriteMetaBody(info, right, body, false, "application/json")
+	if string(leftBody) != `{"model":"left-model","messages":[]}` {
+		t.Errorf("left attempt body = %s", leftBody)
+	}
+	if string(rightBody) != `{"model":"right-model","messages":[]}` {
+		t.Errorf("right attempt body = %s", rightBody)
+	}
+	if string(body) != `{"model":"auto","messages":[]}` {
+		t.Errorf("original replay body mutated: %s", body)
+	}
+	if got := e.router.rewriteMetaBody(requestInfo{Model: "left-model"}, right, body, false, "application/json"); string(got) != string(body) {
+		t.Errorf("real model was rewritten: %s", got)
+	}
+	if got := e.router.rewriteMetaBody(info, left, body, true, "application/json"); string(got) != string(body) {
+		t.Errorf("partial body was rewritten: %s", got)
+	}
+}
