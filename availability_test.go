@@ -398,3 +398,52 @@ func TestABackendThatReallyDiesIsStillMarked(t *testing.T) {
 		t.Fatalf("the healthy backend got %d: %s", res.StatusCode, body)
 	}
 }
+
+func TestRetryAfterBacksOffWithAProbeStreak(t *testing.T) {
+	// A lone failed probe stays at 1s: one probe is not a pattern.
+	if got := retryAfterSeconds(1, 15*time.Second); got != 1 {
+		t.Errorf("retryAfterSeconds(1, 15s) = %d, want 1", got)
+	}
+	// A streak backs off to one probe interval, not the 1s a blip earns.
+	if got := retryAfterSeconds(2, 15*time.Second); got != 15 {
+		t.Errorf("retryAfterSeconds(2, 15s) = %d, want 15", got)
+	}
+	if got := retryAfterSeconds(9, 15*time.Second); got != 15 {
+		t.Errorf("retryAfterSeconds(9, 15s) = %d, want 15 (interval, not the sum)", got)
+	}
+	// A large interval is capped so a permanently down box never asks to wait minutes.
+	if got := retryAfterSeconds(3, 90*time.Second); got != 60 {
+		t.Errorf("retryAfterSeconds(3, 90s) = %d, want 60", got)
+	}
+	// No probe cadence configured: the honest answer is 1.
+	if got := retryAfterSeconds(3, 0); got != 1 {
+		t.Errorf("retryAfterSeconds(3, 0) = %d, want 1", got)
+	}
+}
+
+func TestNamedBoxOutageAdvertisesBackoff(t *testing.T) {
+	live := newFake(t, "strata", "qwen-tiny", "")
+	gone := newFake(t, "icarus", "qwen-tiny", "")
+	e := newEnv(t, []string{"strata=" + live.url(), "icarus=" + gone.url()}, nil)
+	e.pool.opts.HealthInterval = 7 * time.Second
+	// Healthy baseline, then the box dies after rooter has seen it.
+	e.pool.CheckAll()
+	gone.srv.Close()
+	for i := 0; i < 3; i++ {
+		e.pool.CheckAll()
+	}
+	if b := e.pool.Lookup("icarus"); b == nil || b.HealthFails != 3 {
+		t.Fatalf("expected HealthFails=3 after three failed rounds, got %+v", b)
+	}
+	res, body := e.do(withSession(postJSON("/v1/chat/completions",
+		`{"model":"icarus","messages":[{"role":"user","content":"x"}]}`), "streak"))
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("asking for a box with a 3-probe streak got %d: %s", res.StatusCode, body)
+	}
+	if ra := res.Header.Get("Retry-After"); ra != "7" {
+		t.Errorf("Retry-After = %q, want 7 (one probe interval for a 3-probe streak): %s", ra, body)
+	}
+	if v := live.genCounts(); v != 0 {
+		t.Errorf("strata served %d generations for a request naming icarus", v)
+	}
+}

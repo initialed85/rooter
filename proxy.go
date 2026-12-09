@@ -925,6 +925,19 @@ func (r *Router) denial(w http.ResponseWriter, req *http.Request) {
 	authDenied(w, have == "")
 }
 
+// retryAfterHeader answers with the smallest wait that can produce an honest
+// answer. A named-box outage carries the streak and the probe cadence from the
+// moment rooter learned the box was down, so the header reflects how much
+// rooter knows rather than a constant; every other non-404 answer stays at 1,
+// because the truthful thing to ask for there is another look right away.
+func retryAfterHeader(err error) string {
+	var down *backendDownErr
+	if errors.As(err, &down) && down.retryAfter > 0 {
+		return strconv.Itoa(down.retryAfter)
+	}
+	return "1"
+}
+
 func (r *Router) noBackend(w http.ResponseWriter, req *http.Request, info requestInfo, err error, out Outcome, start time.Time) {
 	code := statusForErr(err)
 	msg := "no backend available"
@@ -963,7 +976,7 @@ func (r *Router) noBackend(w http.ResponseWriter, req *http.Request, info reques
 	if code != http.StatusNotFound {
 		// Only a busy/unavailable answer is worth retrying; telling a client to
 		// retry a 404 just teaches it to hammer a model that does not exist.
-		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Retry-After", retryAfterHeader(err))
 	}
 	errJSON(w, code, msg)
 }

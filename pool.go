@@ -441,10 +441,11 @@ func (p *Pool) noCandidateErrLocked(o SelectOpts) error {
 	// as what it means now rather than as an unknown model.
 	if b := p.byNameLocked(o.Model); b != nil && !b.Healthy {
 		return &backendDownErr{
-			asked:   strings.TrimSpace(o.Model),
-			backend: b.Name,
-			fails:   b.HealthFails,
-			down:    b.DownSince,
+			asked:      strings.TrimSpace(o.Model),
+			backend:    b.Name,
+			fails:      b.HealthFails,
+			down:       b.DownSince,
+			retryAfter: retryAfterSeconds(b.HealthFails, p.opts.HealthInterval),
 		}
 	}
 	if o.Eligible != nil && p.healthyCountLocked() > 0 {
@@ -457,10 +458,31 @@ func (p *Pool) noCandidateErrLocked(o SelectOpts) error {
 // the reason the request cannot be served. asked and backend differ when the client
 // used a name retired with -renamed.
 type backendDownErr struct {
-	asked   string
-	backend string
-	fails   int
-	down    time.Time
+	asked      string
+	backend    string
+	fails      int
+	down       time.Time
+	retryAfter int // seconds, computed at the moment of failure
+}
+
+// retryAfterSeconds is the Retry-After an outage answer advertises. A box that
+// has failed a streak of probes cannot be freshly healthy just a second later,
+// and rooter's own next chance to learn anything is the next probe pass, so the
+// backoff is one probe interval, not the 1s a blip earns. A lone failed probe
+// stays at 1: one probe is not a pattern. The cap keeps a permanently down box
+// from asking a client to wait minutes.
+func retryAfterSeconds(fails int, interval time.Duration) int {
+	if fails < 2 || interval <= 0 {
+		return 1
+	}
+	secs := int(interval / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	if secs > 60 {
+		secs = 60
+	}
+	return secs
 }
 
 func (e *backendDownErr) Error() string {
