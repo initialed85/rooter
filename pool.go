@@ -254,6 +254,7 @@ func (p *Pool) MarkUnhealthy(b *Backend, why string) {
 	b.Errors++
 	if b.Healthy {
 		b.Healthy = false
+		b.RecoveredAfter = ""
 		if p.opts.Verbose || true {
 			p.log.Printf("backend %s marked unhealthy: %s", b.Name, why)
 		}
@@ -997,6 +998,7 @@ func (p *Pool) noteFailedProbeLocked(b *Backend) checkFailure {
 	b.HealthFails++
 	b.Checked = now
 	b.Healthy = false
+	b.RecoveredAfter = ""
 	// A failure ends any recovery streak. The passes have to be consecutive, or a box
 	// that answered twice in every five would talk its way back in.
 	b.RecoverStreak = 0
@@ -1113,10 +1115,10 @@ func (p *Pool) HealthLoop(ctx context.Context) {
 				// An outage should have a last line as well as a first one. Without it,
 				// a box that came back left no trace of how long it had been gone.
 				if before.fails > 0 && !before.downSince.IsZero() {
-					p.log.Printf("backend %s healthy again (after %d failed check(s), down %s)",
-						b.Name, before.fails, time.Since(before.downSince).Round(time.Second))
+					p.log.Printf("backend %s healthy again (after %d failed check(s), down %s)%s",
+						b.Name, before.fails, time.Since(before.downSince).Round(time.Second), b.RecoveredAfter)
 				} else {
-					p.log.Printf("backend %s healthy again", b.Name)
+					p.log.Printf("backend %s healthy again%s", b.Name, b.RecoveredAfter)
 				}
 			}
 		}

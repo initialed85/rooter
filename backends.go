@@ -54,13 +54,10 @@ type Backend struct {
 	// RecoveredAfter names how much evidence it took to give this box back; set only
 	// when a probe restored a box rooter had already marked unhealthy.
 	RecoveredAfter string
-	// RecoveredAfter names how much evidence it took to give this box back, set only when a
-	// probe restored a box rooter had already marked unhealthy.
-	RecoveredAfter string
-	LastUsed      time.Time
-	Requests      int64
-	Errors        int64
-	TotalWait     time.Duration
+	LastUsed       time.Time
+	Requests       int64
+	Errors         int64
+	TotalWait      time.Duration
 
 	// Admissions counts every handoff rooter made to this backend. A counter and
 	// not a gauge because the useful question is about a window, not an instant:
