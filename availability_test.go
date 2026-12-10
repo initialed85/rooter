@@ -447,3 +447,145 @@ func TestNamedBoxOutageAdvertisesBackoff(t *testing.T) {
 		t.Errorf("strata served %d generations for a request naming icarus", v)
 	}
 }
+
+// A health check that answers is evidence a box is answering, not a verdict that it is
+// well. Everything below is about that gap: a box flapping back on one good probe hurts,
+// because rooter then hands a session to a llama.cpp still loading weights.
+// -recover-passes and -recover-dwell close it; both default off, so nobody's behaviour
+// changes unless they ask.
+
+// dwellBox is a /models endpoint whose availability flips on demand, so probes can be
+// driven by hand. HealthInterval stays zero everywhere below: no ticker, so a test that
+// calls CheckAll has made exactly the probes it says it made.
+type dwellBox struct {
+	srv    *httptest.Server
+	broken atomic.Bool
+}
+
+func newDwellBox(t *testing.T) *dwellBox {
+	t.Helper()
+	d := &dwellBox{}
+	d.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, "{\"backend\":\"box\"}")
+			return
+		}
+		if d.broken.Load() {
+			http.Error(w, "{\"error\":{\"message\":\"no llama.cpp here\"}}", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen-tiny\"}]}")
+	}))
+	t.Cleanup(d.srv.Close)
+	return d
+}
+
+func dwellPool(t *testing.T, d *dwellBox, opts PoolOpts) (*Pool, *safeBuf) {
+	t.Helper()
+	b, err := parseBackend("box="+d.srv.URL, 1)
+	if err != nil {
+		t.Fatalf("parseBackend: %v", err)
+	}
+	if opts.HealthTimeout == 0 {
+		opts.HealthTimeout = 2 * time.Second
+	}
+	lb := &safeBuf{}
+	return NewPool([]*Backend{b}, opts, d.srv.Client(), log.New(lb, "", 0)), lb
+}
+
+func boxHealthy(t *testing.T, p *Pool) bool {
+	t.Helper()
+	b := p.Lookup("box")
+	if b == nil {
+		t.Fatal("no backend named box")
+	}
+	return b.Healthy
+}
+
+// TestNoDwellByDefault is the promise that nothing changed for anyone who did not ask:
+// one passing probe gives a box back, which is what every release before this did.
+func TestNoDwellByDefault(t *testing.T) {
+	d := newDwellBox(t)
+	p, _ := dwellPool(t, d, PoolOpts{})
+	d.broken.Store(true)
+	p.CheckAll()
+	if boxHealthy(t, p) {
+		t.Fatal("a refused probe should have marked the box down")
+	}
+	d.broken.Store(false)
+	p.CheckAll()
+	if !boxHealthy(t, p) {
+		t.Fatal("the first passing probe should restore a box when no dwell is configured")
+	}
+}
+
+// TestRecoverPassesHoldTheBoxBack is the other side: rooter wants N consecutive passes
+// before it believes a box.
+func TestRecoverPassesHoldTheBoxBack(t *testing.T) {
+	d := newDwellBox(t)
+	p, lb := dwellPool(t, d, PoolOpts{RecoverPasses: 3})
+	d.broken.Store(true)
+	p.CheckAll()
+	d.broken.Store(false)
+	for i := 1; i <= 2; i++ {
+		p.CheckAll()
+		if boxHealthy(t, p) {
+			t.Fatalf("box came back after %d passing probe(s); -recover-passes is 3", i)
+		}
+	}
+	p.CheckAll()
+	if !boxHealthy(t, p) {
+		t.Fatal("box did not come back on the third passing probe")
+	}
+	// An operator has to be able to see why a live box is getting no traffic.
+	if !strings.Contains(lb.String(), "stays out for 2 more pass(es)") {
+		t.Errorf("no hold note logged; got: %s", lb.String())
+	}
+}
+
+// TestRecoverDwellHoldsEvenAfterEnoughPasses separates the clock from the counter: with
+// one pass allowed, dwell alone has to keep the box out. If this fails while the passes
+// test passes, the two knobs have been collapsed into one.
+func TestRecoverDwellHoldsEvenAfterEnoughPasses(t *testing.T) {
+	d := newDwellBox(t)
+	p, _ := dwellPool(t, d, PoolOpts{RecoverPasses: 1, RecoverDwell: time.Second})
+	d.broken.Store(true)
+	p.CheckAll()
+	d.broken.Store(false)
+	p.CheckAll() // the streak starts here; not a second has passed yet
+	if boxHealthy(t, p) {
+		t.Fatal("a 1s -recover-dwell was ignored: the first passing probe restored the box")
+	}
+	time.Sleep(1200 * time.Millisecond)
+	p.CheckAll()
+	if !boxHealthy(t, p) {
+		t.Fatal("box did not come back once the dwell had elapsed")
+	}
+}
+
+// TestAFailedProbeRestartsTheRecoveryStreak is the word "consecutive" earning its place:
+// a box that answers every other probe must never be handed back.
+func TestAFailedProbeRestartsTheRecoveryStreak(t *testing.T) {
+	d := newDwellBox(t)
+	p, _ := dwellPool(t, d, PoolOpts{RecoverPasses: 3})
+	d.broken.Store(true)
+	p.CheckAll()
+	d.broken.Store(false)
+	p.CheckAll() // streak 1 of 3
+	d.broken.Store(true)
+	p.CheckAll() // a failure starts the count again from zero
+	for i := 1; i <= 2; i++ {
+		d.broken.Store(false)
+		p.CheckAll()
+		if boxHealthy(t, p) {
+			t.Fatalf("flapping box came back after %d pass(es) since the failure", i)
+		}
+	}
+	d.broken.Store(false)
+	p.CheckAll() // third consecutive pass since that failure
+	if !boxHealthy(t, p) {
+		t.Fatal("box did not come back on the third consecutive pass after a failed probe")
+	}
+}

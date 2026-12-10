@@ -33,10 +33,17 @@ type Backend struct {
 	// and looked like a backend nobody was polling.
 	HealthFails int
 	DownSince   time.Time
-	LastUsed    time.Time
-	Requests    int64
-	Errors      int64
-	TotalWait   time.Duration
+	// RecoverStreak counts consecutive probes that passed while rooter still had this
+	// box marked unhealthy, and RecoverSince is when that streak began. One answered
+	// /models is not a recovered server: a box in a restart loop answers exactly one
+	// probe per boot, and restoring on the first is how it gets traffic back a second
+	// before it dies again.
+	RecoverStreak int
+	RecoverSince  time.Time
+	LastUsed      time.Time
+	Requests      int64
+	Errors        int64
+	TotalWait     time.Duration
 
 	// Admissions counts every handoff rooter made to this backend. A counter and
 	// not a gauge because the useful question is about a window, not an instant:

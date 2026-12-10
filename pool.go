@@ -26,9 +26,15 @@ type PoolOpts struct {
 	Poll           time.Duration // safety-net recheck while blocked
 	HealthInterval time.Duration
 	HealthTimeout  time.Duration
-	MetaModels     []string   // model names that mean "whoever is freest", not a real model
-	Renamed        []Renaming // retired backend names that still resolve, to a backend that exists
-	Verbose        bool
+	MetaModels     []string // model names that mean "whoever is freest", not a real model
+	// Recovery dwell: how much evidence rooter wants before it gives back a box it has
+	// marked unhealthy. RecoverPasses counts consecutive passing probes (1 = restore on
+	// the first, which is what every release before this did) and RecoverDwell is how
+	// long that streak must have been running. Both default to no dwell at all.
+	RecoverPasses int
+	RecoverDwell  time.Duration
+	Renamed       []Renaming // retired backend names that still resolve, to a backend that exists
+	Verbose       bool
 }
 
 // The built-in meta model names. Neither is a claim about weights: a request for
@@ -61,6 +67,12 @@ type Pool struct {
 func NewPool(backends []*Backend, opts PoolOpts, client *http.Client, logger *log.Logger) *Pool {
 	if opts.Poll <= 0 {
 		opts.Poll = time.Second
+	}
+	if opts.RecoverPasses < 1 {
+		opts.RecoverPasses = 1
+	}
+	if opts.RecoverDwell < 0 {
+		opts.RecoverDwell = 0
 	}
 	p := &Pool{
 		backends: backends,
@@ -871,15 +883,43 @@ func (p *Pool) Check(b *Backend) error {
 	if len(ids) > 0 {
 		b.DefaultModel = ids[0]
 	}
-	b.Healthy = true
 	b.Checked = time.Now()
-	// A probe that passed ends any outage streak, which is what makes the failure
-	// counters below mean "how long has this box been down" rather than "how many
-	// times has anything ever gone wrong".
-	b.HealthFails = 0
-	b.DownSince = time.Time{}
+	now := time.Now()
+	// A passing probe is evidence, not a verdict. A box rooter has already marked
+	// unhealthy comes back only after RecoverPasses consecutive passes and, when set,
+	// after that streak has been running for RecoverDwell. The dwell clock starts at the
+	// first passing probe, not at the outage, so an hour of downtime does not buy an
+	// early return on the first flap afterwards.
+	held := false
+	holdNote := ""
+	if !b.Healthy {
+		if b.RecoverSince.IsZero() {
+			b.RecoverSince = now
+		}
+		b.RecoverStreak++
+		if b.RecoverStreak < p.opts.RecoverPasses || now.Sub(b.RecoverSince) < p.opts.RecoverDwell {
+			held = true
+			if b.RecoverStreak == 1 {
+				holdNote = fmt.Sprintf("backend %s answers probes again but stays out for %d more pass(es) and %s of dwell",
+					b.Name, p.opts.RecoverPasses-b.RecoverStreak, p.opts.RecoverDwell)
+			}
+		}
+	}
+	if !held {
+		b.Healthy = true
+		b.RecoverStreak = 0
+		b.RecoverSince = time.Time{}
+		// A probe that passed ends any outage streak, which is what makes the failure
+		// counters below mean "how long has this box been down" rather than "how many
+		// times has anything ever gone wrong".
+		b.HealthFails = 0
+		b.DownSince = time.Time{}
+	}
 	p.notify()
 	p.mu.Unlock()
+	if holdNote != "" {
+		p.log.Printf("%s", holdNote)
+	}
 	return nil
 }
 
@@ -889,6 +929,10 @@ func (p *Pool) SetHealth(b *Backend, healthy bool) {
 		b.Healthy = healthy
 		if !healthy {
 			b.Errors++
+			// Marked down outside the probe path: whatever recovery streak was running
+			// starts again from zero.
+			b.RecoverStreak = 0
+			b.RecoverSince = time.Time{}
 		}
 		p.notify()
 	}
@@ -924,6 +968,10 @@ func (p *Pool) noteFailedProbeLocked(b *Backend) checkFailure {
 	b.HealthFails++
 	b.Checked = now
 	b.Healthy = false
+	// A failure ends any recovery streak. The passes have to be consecutive, or a box
+	// that answered twice in every five would talk its way back in.
+	b.RecoverStreak = 0
+	b.RecoverSince = time.Time{}
 	p.notify()
 	out.streak = b.HealthFails
 	out.down = now.Sub(b.DownSince)
@@ -1025,6 +1073,13 @@ func (p *Pool) HealthLoop(ctx context.Context) {
 				}
 				if before.healthy {
 					continue // steady state: a passing probe is not news
+				}
+				// A probe can pass and still not restore the box: dwell may be holding it
+				// out. Check returns an error only for a probe that failed, so "no error" is
+				// not the same as "is back" - saying otherwise would tell an operator the
+				// outage ended while rooter still keeps traffic off that box.
+				if !p.probeState(b).healthy {
+					continue
 				}
 				// An outage should have a last line as well as a first one. Without it,
 				// a box that came back left no trace of how long it had been gone.

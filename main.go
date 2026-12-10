@@ -30,6 +30,8 @@ type Config struct {
 	RetryWait      time.Duration
 	HealthInterval time.Duration
 	HealthTimeout  time.Duration
+	RecoverPasses  int
+	RecoverDwell   time.Duration
 	RequestTimeout time.Duration
 	MetaModels     []string
 	SpillAfter     time.Duration
@@ -118,6 +120,15 @@ with no key, so a scraper does not have to hold the front-door key: a scrape tha
 must be re-fed a rotating secret is a scrape that breaks twice. Only the metrics
 path answers there, which is why that port can be left off the ingress entirely.
 
+-recover-passes and -recover-dwell decide how much evidence rooter wants before it
+gives a box back the traffic it took away. By default one passing probe restores a
+backend, which is right for a box that was briefly unreachable and wrong for one in a
+restart loop: it answers exactly one probe per boot and gets live requests on the
+strength of that one answer. Three passes over five minutes means a recovery has to be
+boring before anyone depends on it. The dwell clock runs from the first passing probe
+and not from the outage, so a long outage does not buy an early return. Both default to
+no dwell, which is what every release before this one did.
+
 -events-dir makes the per-call record durable: every finished call is appended as
 one JSON line carrying exactly what /rooter/events would have served, and whole
 oldest files are deleted past -events-max-mb. Without it the record lives in
@@ -138,6 +149,8 @@ volume costs a counted drop, never a request.
 	fs.DurationVar(&c.RetryWait, "retry-wait", 5*time.Second, "max wait for an alternative backend when retrying")
 	fs.DurationVar(&c.HealthInterval, "health-interval", 15*time.Second, "how often to poll backend /models (0 = only at start)")
 	fs.DurationVar(&c.HealthTimeout, "health-timeout", 10*time.Second, "per-backend health check timeout")
+	fs.IntVar(&c.RecoverPasses, "recover-passes", 1, "consecutive passing health probes before rooter gives back a backend it has marked unhealthy (1 = restore on the first)")
+	fs.DurationVar(&c.RecoverDwell, "recover-dwell", 0, "how long that streak of passing probes must have been running before the backend returns; the clock starts at the first passing probe (0 = no wait)")
 	fs.DurationVar(&c.RequestTimeout, "request-timeout", 0, "hard cap on a generation request, queue included (0 = none)")
 	fs.Var((*stringList)(&c.MetaModels), "meta-model", "extra model name that means \"whichever backend is freest\" (repeatable; auto and default are built in)")
 	fs.DurationVar(&c.SpillAfter, "spill-after", 0, "stop waiting on a busy sticky backend after this long and take another eligible one (0 = never)")
@@ -214,6 +227,8 @@ func main() {
 		Poll:           time.Second,
 		HealthInterval: cfg.HealthInterval,
 		HealthTimeout:  cfg.HealthTimeout,
+		RecoverPasses:  cfg.RecoverPasses,
+		RecoverDwell:   cfg.RecoverDwell,
 		MetaModels:     cfg.MetaModels,
 		Renamed:        renamed,
 		Verbose:        cfg.Verbose,
