@@ -366,6 +366,21 @@ Everything under `/rooter/` belongs to rooter; every other path is proxied. If
   serialising three prompts and a 4-slot box running them in parallel both read as
   "busy 3 of 4" from here — and a caller sizing a deadline should size it against
   the queued one.
+- Both `/rooter/stats` and the `rooter` block of `/v1/models` carry a **context
+  window** when rooter has evidence for one: `contextWindow` /
+  `context_window`, plus `contextWindowSource` / `context_window_source`. The source
+  is part of the record because two claims are mixed here —
+  `props.default_generation_settings.n_ctx` (or `props.n_ctx`) is the window the
+  runner was actually configured with, while `models.max_model_len` is a number the
+  models list merely advertises (MLX and omlx expose no `/props`, but they do
+  advertise this, on a document rooter already fetches every check). `/props` is
+  read at the **box root**, so a `-backend` url ending in `/v1` still finds it;
+  it is probed at most once per backend every six hours, and only when the models
+  list said nothing. A box that publishes neither gets **no field** — never a
+  default of 131072 — because an absent window means "find out before you commit a
+  big prompt", and rooter would rather not answer that for you. For a model two
+  boxes both serve, the window is published only while every box serving it agrees
+  on both the number and its source, since rooter picks the box and not you.
 - `GET /rooter/metrics` — Prometheus gauges and counters, plus per-`(backend,
   model)` families: `rooter_model_duration_seconds`, `_ttft_seconds`,
   `_prefill_seconds`, `_decode_seconds` histograms, `_requests_total`,

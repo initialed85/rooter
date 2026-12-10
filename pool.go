@@ -831,6 +831,9 @@ func (p *Pool) MergeEstimates(rendered []byte, wantBytes int64) []byte {
 type modelsDoc struct {
 	Data []struct {
 		ID string `json:"id"`
+		// max_model_len is what MLX and omlx advertise per model; llama.cpp leaves it
+		// out and answers /props instead.
+		MaxModelLen json.RawMessage `json:"max_model_len"`
 	} `json:"data"`
 	Error json.RawMessage `json:"error"`
 }
@@ -884,6 +887,13 @@ func (p *Pool) Check(b *Backend) error {
 		b.DefaultModel = ids[0]
 	}
 	b.Checked = time.Now()
+	// The models list rooter already fetched advertises a window on some boxes (MLX,
+	// omlx), so that number is free and it fills the gap before /props is asked for.
+	// It never overwrites one that arrived from the server itself.
+	b.ModelCtx = advertisedWindows(doc)
+	if b.ContextWindow == 0 {
+		b.ContextWindow, b.CtxSource = windowFor(b)
+	}
 	now := time.Now()
 	// A passing probe is evidence, not a verdict. A box rooter has already marked
 	// unhealthy comes back only after RecoverPasses consecutive passes and, when set,
@@ -920,6 +930,10 @@ func (p *Pool) Check(b *Backend) error {
 	if holdNote != "" {
 		p.log.Printf("%s", holdNote)
 	}
+	// Only after the health result is settled, and only when nothing else told rooter
+	// the window: a box that serves no /props is asked once every ctxProbeInterval and
+	// not on every check.
+	p.probeContextWindow(b)
 	return nil
 }
 

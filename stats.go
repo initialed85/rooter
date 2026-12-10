@@ -220,6 +220,12 @@ func (p *Pool) Stats() []map[string]any {
 		if !b.DownSince.IsZero() {
 			entry["downSince"] = b.DownSince
 		}
+		// Same rule as the catalog: the window is published with its source, and a box
+		// rooter has learned nothing about is absent rather than zero.
+		if b.ContextWindow > 0 {
+			entry["contextWindow"] = b.ContextWindow
+			entry["contextWindowSource"] = b.CtxSource
+		}
 		out = append(out, entry)
 	}
 	return out

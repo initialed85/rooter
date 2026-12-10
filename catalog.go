@@ -42,6 +42,12 @@ type modelRooterInfo struct {
 	Healthy      bool     `json:"healthy"`
 	SlotsFree    int      `json:"slots_free"`
 	SlotsTotal   int      `json:"slots_total"`
+	// ContextWindow is how large a prompt this model will accept, and ContextWindowSource
+	// says whether the box configured it (/props n_ctx) or merely advertises it
+	// (max_model_len on the models list). Both are omitted when rooter has no evidence:
+	// an absent field means "ask before you commit a big prompt", not "zero".
+	ContextWindow       int    `json:"context_window,omitempty"`
+	ContextWindowSource string `json:"context_window_source,omitempty"`
 }
 
 type modelsCatalog struct {
@@ -73,17 +79,19 @@ func (p *Pool) Catalog() []modelEntry {
 	out := make([]modelEntry, 0, len(ids)+len(p.backends)+len(p.meta))
 	for _, id := range ids {
 		names := backendNames(byID[id])
+		info := modelRooterInfo{
+			Backend:    names[0],
+			Backends:   names,
+			Healthy:    anyHealthy(byID[id]),
+			SlotsFree:  freeOf(byID[id]),
+			SlotsTotal: sumSlots(byID[id]),
+		}
+		info.ContextWindow, info.ContextWindowSource = windowOf(byID[id], id)
 		out = append(out, modelEntry{
 			ID:      id,
 			Object:  "model",
 			OwnedBy: names[0],
-			Rooter: modelRooterInfo{
-				Backend:    names[0],
-				Backends:   names,
-				Healthy:    anyHealthy(byID[id]),
-				SlotsFree:  freeOf(byID[id]),
-				SlotsTotal: sumSlots(byID[id]),
-			},
+			Rooter:  info,
 		})
 	}
 
@@ -107,6 +115,10 @@ func (p *Pool) Catalog() []modelEntry {
 				Healthy:      b.Healthy,
 				SlotsFree:    b.free(),
 				SlotsTotal:   b.Concurrency,
+				// Naming the box means naming whatever it is serving, so the window that
+				// applies is the box's own.
+				ContextWindow:       b.ContextWindow,
+				ContextWindowSource: b.CtxSource,
 			},
 		})
 	}
@@ -129,14 +141,16 @@ func (p *Pool) Catalog() []modelEntry {
 			OwnedBy:  "rooter",
 			priority: 1,
 			Rooter: modelRooterInfo{
-				Backend:      b.Name,
-				Backends:     []string{b.Name},
-				Alias:        true,
-				AliasOf:      b.Name,
-				DefaultModel: b.DefaultModel,
-				Healthy:      b.Healthy,
-				SlotsFree:    b.free(),
-				SlotsTotal:   b.Concurrency,
+				Backend:             b.Name,
+				Backends:            []string{b.Name},
+				Alias:               true,
+				AliasOf:             b.Name,
+				DefaultModel:        b.DefaultModel,
+				Healthy:             b.Healthy,
+				SlotsFree:           b.free(),
+				SlotsTotal:          b.Concurrency,
+				ContextWindow:       b.ContextWindow,
+				ContextWindowSource: b.CtxSource,
 			},
 		})
 	}

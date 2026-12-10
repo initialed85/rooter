@@ -27,6 +27,17 @@ type Backend struct {
 	ModelIDs     []string        // same ids in /models document order, which is meaningful
 	DefaultModel string          // ModelIDs[0]: what this box is actually serving
 	Checked      time.Time
+	// ContextWindow is the largest prompt this box will take, in tokens, and
+	// CtxSource says which kind of claim it is: the runner's configured n_ctx (from
+	// /props) or a max_model_len the models list advertises. Zero with an empty source
+	// means rooter never learned one, and no field is published - the number is never
+	// guessed.
+	ContextWindow int
+	CtxSource     string
+	ModelCtx      map[string]int // advertised max_model_len per model id, nil if none
+	// ctxProbed is when /props was last asked for. Stamped whether or not the box
+	// answered, so a box with no /props is probed once and not on every check.
+	ctxProbed time.Time
 	// HealthFails counts consecutive failed health probes and DownSince is when the
 	// streak began. Without them a box that stays down is invisible: `checked` was
 	// only ever advanced by a probe that passed, so during a live outage it sat still
@@ -151,6 +162,13 @@ func (b *Backend) MarshalJSON() ([]byte, error) {
 	if b.RestoreSamps > 0 {
 		out["restoreTokS"] = round1(b.RestoreTokS)
 		out["restoreSamples"] = b.RestoreSamps
+	}
+	// The window is published with its source, because "131072" out of a server's own
+	// config and "131072" a models list advertises are different claims. Absent means
+	// unknown; a zero here would read as a box that takes no prompt at all.
+	if b.ContextWindow > 0 {
+		out["contextWindow"] = b.ContextWindow
+		out["contextWindowSource"] = b.CtxSource
 	}
 	return json.Marshal(out)
 }
