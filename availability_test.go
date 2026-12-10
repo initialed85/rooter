@@ -601,11 +601,10 @@ func TestHealthyAgainNamesItsCause(t *testing.T) {
 		want string // substring the recovery line must carry; "" means it must carry none
 	}{
 		{"no dwell configured", PoolOpts{}, ""},
-		// Not an exact count: the streak is bounded below by RecoverPasses but grows for as
-		// long as the dwell keeps the box out (the exact number depends on wall-clock timing,
-		// so asserting it would make the test timing-dependent). We only require the cause
-		// clause to be present when dwell is configured.
-		{"dwell configured", PoolOpts{RecoverPasses: 2, RecoverDwell: 300 * time.Millisecond}, "passing probe(s)"},
+		// The probe count is the configured quota, not the running streak (which grows for
+		// as long as the dwell holds the box out), so this exact count is deterministic
+		// and does not depend on wall-clock probe timing.
+		{"dwell configured", PoolOpts{RecoverPasses: 2, RecoverDwell: 300 * time.Millisecond}, "after 2 passing probe(s)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

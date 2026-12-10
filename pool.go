@@ -919,7 +919,7 @@ func (p *Pool) Check(b *Backend) error {
 	}
 	if !held {
 		if wasOut {
-			b.RecoveredAfter = recoveredNote(p.opts, b.RecoverStreak, now.Sub(b.RecoverSince))
+			b.RecoveredAfter = recoveredNote(p.opts, now.Sub(b.RecoverSince))
 		}
 		b.Healthy = true
 		b.RecoverStreak = 0
@@ -946,11 +946,18 @@ func (p *Pool) Check(b *Backend) error {
 // no recovery evidence was required. "healthy again" alone could not tell an operator whether
 // rooter held the box out for three passes or restored it on the first answer - the difference
 // between dwell working and dwell never having been configured.
-func recoveredNote(opts PoolOpts, passes int, heldFor time.Duration) string {
+//
+// The probe count printed is the CONFIGURED QUOTA (opts.RecoverPasses), deliberately NOT the
+// running streak b.RecoverStreak: when the dwell clock dominates recovery the streak far
+// exceeds the quota (with RecoverPasses=2 and RecoverDwell=300ms, ~17 probes fit inside the
+// dwell), and an operator who set 2 would read "after 17 passing probe(s)" as the flag having
+// been ignored. The quota is the number the operator asked for; the elapsed evidence is the
+// proof rooter actually waited it out.
+func recoveredNote(opts PoolOpts, heldFor time.Duration) string {
 	if opts.RecoverPasses <= 1 && opts.RecoverDwell <= 0 {
 		return ""
 	}
-	return fmt.Sprintf(" after %d passing probe(s), %s of evidence", passes, heldFor.Round(time.Millisecond))
+	return fmt.Sprintf(" after %d passing probe(s), %s of evidence", opts.RecoverPasses, heldFor.Round(time.Millisecond))
 }
 
 func (p *Pool) SetHealth(b *Backend, healthy bool) {
