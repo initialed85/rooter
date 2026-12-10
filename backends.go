@@ -51,6 +51,12 @@ type Backend struct {
 	// before it dies again.
 	RecoverStreak int
 	RecoverSince  time.Time
+	// RecoveredAfter names how much evidence it took to give this box back; set only
+	// when a probe restored a box rooter had already marked unhealthy.
+	RecoveredAfter string
+	// RecoveredAfter names how much evidence it took to give this box back, set only when a
+	// probe restored a box rooter had already marked unhealthy.
+	RecoveredAfter string
 	LastUsed      time.Time
 	Requests      int64
 	Errors        int64

@@ -589,3 +589,55 @@ func TestAFailedProbeRestartsTheRecoveryStreak(t *testing.T) {
 		t.Fatal("box did not come back on the third consecutive pass after a failed probe")
 	}
 }
+
+// TestHealthyAgainNamesItsCause is about the last line of an outage. Two different restores
+// used to print the same sentence: a box handed back on the first passing probe, and a box
+// handed back only once rooter's own recovery evidence was satisfied. An operator reading
+// the log could not tell whether -recover-passes and -recover-dwell had done anything at all.
+func TestHealthyAgainNamesItsCause(t *testing.T) {
+	cases := []struct {
+		name string
+		opts PoolOpts
+		want string // substring the recovery line must carry; "" means it must carry none
+	}{
+		{"no dwell configured", PoolOpts{}, ""},
+		{"dwell configured", PoolOpts{RecoverPasses: 2, RecoverDwell: 300 * time.Millisecond}, "after 2 passing probe(s)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDwellBox(t)
+			tc.opts.HealthInterval = 20 * time.Millisecond
+			p, lb := dwellPool(t, d, tc.opts)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go p.HealthLoop(ctx)
+
+			d.broken.Store(true)
+			eventually(t, 2*time.Second, "the box to be marked down", func() bool { return !boxHealthy(t, p) })
+			d.broken.Store(false)
+			eventually(t, 3*time.Second, "the box to come back", func() bool { return boxHealthy(t, p) })
+			line := recoveryLine(t, lb.String())
+			if tc.want == "" {
+				if strings.Contains(line, "evidence") {
+					t.Errorf("recovery line claims evidence nobody asked for: %q", line)
+				}
+				return
+			}
+			if !strings.Contains(line, tc.want) {
+				t.Errorf("recovery line does not name its cause; want %q in %q", tc.want, line)
+			}
+		})
+	}
+}
+
+// recoveryLine pulls the one line out of a buffer that also holds probe chatter.
+func recoveryLine(t *testing.T, log string) string {
+	t.Helper()
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, "healthy again") {
+			return l
+		}
+	}
+	t.Fatalf("no recovery line in log: %s", log)
+	return ""
+}

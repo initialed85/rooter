@@ -902,6 +902,7 @@ func (p *Pool) Check(b *Backend) error {
 	// early return on the first flap afterwards.
 	held := false
 	holdNote := ""
+	wasOut := !b.Healthy
 	if !b.Healthy {
 		if b.RecoverSince.IsZero() {
 			b.RecoverSince = now
@@ -916,6 +917,9 @@ func (p *Pool) Check(b *Backend) error {
 		}
 	}
 	if !held {
+		if wasOut {
+			b.RecoveredAfter = recoveredNote(p.opts, b.RecoverStreak, now.Sub(b.RecoverSince))
+		}
 		b.Healthy = true
 		b.RecoverStreak = 0
 		b.RecoverSince = time.Time{}
@@ -935,6 +939,17 @@ func (p *Pool) Check(b *Backend) error {
 	// not on every check.
 	p.probeContextWindow(b)
 	return nil
+}
+
+// recoveredNote names how much evidence it took to hand a box back, and returns nothing when
+// no recovery evidence was required. "healthy again" alone could not tell an operator whether
+// rooter held the box out for three passes or restored it on the first answer - the difference
+// between dwell working and dwell never having been configured.
+func recoveredNote(opts PoolOpts, passes int, heldFor time.Duration) string {
+	if opts.RecoverPasses <= 1 && opts.RecoverDwell <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" after %d passing probe(s), %s of evidence", passes, heldFor.Round(time.Millisecond))
 }
 
 func (p *Pool) SetHealth(b *Backend, healthy bool) {
