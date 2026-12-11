@@ -184,6 +184,15 @@ type callRecord struct {
 	DecodeTokS           *float64 `json:"decode_tok_s,omitempty"`
 	CacheHitRate         *float64 `json:"cache_hit_rate,omitempty"`
 	FinishReason         string   `json:"finish_reason,omitempty"`
+	// TimingSource says which shape the numbers above came from, because two shapes
+	// are live on this fleet and they are not interchangeable: llama.cpp-family
+	// runners publish a top-level `timings` object, and omlx publishes the same
+	// quantities inside `usage` in seconds. Reading one as the other is how a 34.05 s
+	// prefill becomes 0.034 ms, and a warm restore gets priced as fresh prefill.
+	// "timings" means the top-level object, "usage" means omlx's usage block, and
+	// absent means no runner on this call reported any timing at all - a different
+	// claim from a zero, so it stays omitted rather than publishing "".
+	TimingSource string `json:"timing_source,omitempty"`
 
 	// flightID and flightBackend are rooter's own in-flight bookkeeping, not part of
 	// the record: unexported, so they never reach the event ring or a client. They
@@ -207,16 +216,29 @@ type timingsDoc struct {
 	Created int64           `json:"created"`
 	Model   string          `json:"model"`
 	Timings json.RawMessage `json:"timings"`
-	Usage   struct {
-		PromptTokens     *int `json:"prompt_tokens"`
-		CompletionTokens *int `json:"completion_tokens"`
-		PromptTokensDet  struct {
-			Cached *int `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage   omlxUsage       `json:"usage"`
 	Choices []struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+}
+
+// omlxUsage is the `usage` block as rooter reads it. For a llama.cpp-family runner
+// it carries the token counts and nothing else, with all of the timing in the
+// sibling `timings` object. omlx is the opposite: it sends no `timings` object at
+// all and puts its whole accounting inside `usage`, measured in SECONDS - which is
+// the one detail that has burned this file before. The two rate fields are the
+// runner's own arithmetic and are published as stated, not recomputed here.
+type omlxUsage struct {
+	PromptTokens     *int `json:"prompt_tokens"`
+	CompletionTokens *int `json:"completion_tokens"`
+	PromptTokensDet  struct {
+		Cached *int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+
+	PromptEvalDuration        *float64 `json:"prompt_eval_duration"`
+	GenerationDuration        *float64 `json:"generation_duration"`
+	PromptTokensPerSecond     *float64 `json:"prompt_tokens_per_second"`
+	GenerationTokensPerSecond *float64 `json:"generation_tokens_per_second"`
 }
 
 type timingsRaw struct {
@@ -260,14 +282,38 @@ func (c *callRecord) absorb(doc *timingsDoc) {
 			c.FinishReason = ch.FinishReason
 		}
 	}
-	if len(doc.Timings) == 0 {
+
+	// Exactly one timing shape is read per call, and the one that was read is named
+	// on the row, because the two shapes on this fleet are not interchangeable: a
+	// llama.cpp-family runner reports a top-level `timings` object in milliseconds,
+	// while omlx reports no such object and puts the same quantities inside `usage`
+	// in seconds. Reading one as the other is how a 34.05 s prefill turns into
+	// 0.034 ms and a warm restore gets priced as if it were fresh work.
+	//
+	// A timings block wins outright when there is one, so nothing the established
+	// path normalises can be overwritten by the usage block sitting beside it, and a
+	// row whose runner reported neither shape keeps every derived field unset exactly
+	// as it was before omlx was read at all.
+	switch {
+	case len(doc.Timings) > 0:
+		var t timingsRaw
+		if err := json.Unmarshal(doc.Timings, &t); err != nil {
+			return
+		}
+		c.absorbTimings(&t, doc.Timings)
+	case c.absorbUsageTimings(&doc.Usage):
+	default:
 		return
 	}
-	var t timingsRaw
-	if err := json.Unmarshal(doc.Timings, &t); err != nil {
-		return
-	}
-	c.Extra = doc.Timings
+	c.deriveCacheHitRate()
+}
+
+// absorbTimings normalises a llama.cpp-family top-level `timings` object. This is
+// the path that has been reading these numbers in production; the omlx support
+// alongside it changes nothing here, field for field.
+func (c *callRecord) absorbTimings(t *timingsRaw, raw json.RawMessage) {
+	c.TimingSource = "timings"
+	c.Extra = raw
 	setf := func(p **float64, v *float64) {
 		if v != nil {
 			*p = v
@@ -357,9 +403,93 @@ func (c *callRecord) absorb(doc *timingsDoc) {
 		v := float64(*c.CompletionTokens) / (*c.DecodeMs / 1000)
 		c.DecodeTokS = &v
 	}
-	// A hit rate is only meaningful against the prompt total. Cached tokens cannot
-	// exceed it, and if the two disagree the runner said something rooter cannot
-	// reconcile, so rooter says nothing rather than publishing 9.8.
+}
+
+// absorbUsageTimings reads the timings omlx keeps inside its own `usage` block, and
+// reports whether it found any worth publishing so the caller can tell "this runner
+// reported timings in the usage shape" from "no runner told us anything".
+//
+// omlx sends no top-level `timings` object at all. Its usage block carries
+// prompt_eval_duration and generation_duration in SECONDS, plus its own arithmetic
+// as prompt_tokens_per_second and generation_tokens_per_second. Everything rooter
+// publishes elsewhere is in milliseconds, so the conversion below is the whole
+// ballgame: 34.05 s of prefill is 34050 ms, and reading that field as already being
+// milliseconds - or dividing by 1000 instead of multiplying - turns a 34 second
+// prefill into 0.034 ms and prices the box at a million tokens a second. The rates
+// are published as the runner stated them rather than recomputed, because that is
+// omlx's own accounting of its own work and rooter's job here is to carry it, not to
+// second-guess the denominator.
+//
+// prompt_tokens_computed follows the same rule as everywhere else on this record -
+// the work actually done - so a warm call reports the tokens evaluated after the
+// cached prefix rather than the whole prompt. Unlike the llama.cpp path nothing here
+// reconstructs prompt_tokens and nothing sets prompt_tokens_derived: this runner
+// sends prompt_tokens as itself, and the cache count beside it is the only thing
+// rooter subtracts.
+func (c *callRecord) absorbUsageTimings(u *omlxUsage) bool {
+	found := false
+	if v := usageSecondsToMS(u.PromptEvalDuration); v != nil {
+		c.PrefillMs = v
+		found = true
+	}
+	if v := usageSecondsToMS(u.GenerationDuration); v != nil {
+		c.DecodeMs = v
+		found = true
+	}
+	if v := u.PromptTokensPerSecond; v != nil && usableRate(*v) {
+		c.PrefillTokS = v
+		found = true
+	}
+	if v := u.GenerationTokensPerSecond; v != nil && usableRate(*v) {
+		c.DecodeTokS = v
+		found = true
+	}
+	if !found {
+		return false // a usage block with counts and no timing: nothing to normalise
+	}
+	c.TimingSource = "usage"
+
+	if total := u.PromptTokens; total != nil {
+		computed := *total
+		if cached := u.PromptTokensDet.Cached; cached != nil && *cached > 0 && *cached <= *total {
+			computed = *total - *cached
+		}
+		c.PromptTokensComputed = &computed
+	}
+	return true
+}
+
+// usageSecondsToMS converts one of omlx's second-denominated durations into the
+// milliseconds every *_ms field on this record uses, and returns nil for a value
+// rooter should not publish at all: absent, negative, or not a number. The rounding
+// kills float dust at the microsecond level without inventing precision the runner
+// did not report - 0.57 s is exactly 570 ms, never 569.9999999999999.
+func usageSecondsToMS(sec *float64) *float64 {
+	if sec == nil || math.IsNaN(*sec) || math.IsInf(*sec, 0) || *sec < 0 {
+		return nil
+	}
+	ms := math.Round(*sec*1e6) / 1e3
+	return &ms
+}
+
+// usableRate reports whether a throughput the runner stated can be published. A
+// negative or non-finite rate is not a measurement, and publishing one would price
+// the box at nonsense for as long as the average remembers it.
+func usableRate(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+// deriveCacheHitRate publishes the share of the prompt that came out of the KV
+// cache. It is deliberately not part of either timing shape's own parsing: the two
+// counts it needs come from `usage` whichever shape the timings arrived in, and
+// while omlx support was added the derivation stayed behind an early return that
+// only the timings shape could reach, so every omlx call - warm ones most of all -
+// published no hit rate at all.
+//
+// A hit rate is only meaningful against the prompt total. Cached tokens cannot
+// exceed it, and if the two disagree the runner said something rooter cannot
+// reconcile, so rooter says nothing rather than publishing 9.8.
+func (c *callRecord) deriveCacheHitRate() {
 	if c.CachedTokens != nil && c.PromptTokens != nil && *c.PromptTokens > 0 && *c.CachedTokens >= 0 && *c.CachedTokens <= *c.PromptTokens {
 		v := float64(*c.CachedTokens) / float64(*c.PromptTokens)
 		c.CacheHitRate = &v

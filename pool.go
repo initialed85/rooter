@@ -681,11 +681,14 @@ func (p *Pool) EndFlight(b *Backend, id int64) {
 // subtracted, because Estimates is about to predict that wait separately and
 // counting it twice would make a busy box look slower than it is.
 //
-// Two rates, never mixed. A cold sample is one where the runner evaluated at least
-// 2,000 tokens and at least half the prompt - that is fresh work, and it is the
-// number a new prompt should be costed at. A warm sample is one where the runner
-// restored at least 2,000 tokens, which measures prefix restore, typically ten to
-// thirty times faster. Mixing them produces a rate that describes neither box.
+// One rate, and two measurements that are not rates. A cold sample is one where the
+// runner evaluated at least 2,000 tokens and at least half the prompt - that is fresh
+// work, and ColdTokS is the number a new prompt should be costed at. A warm sample is
+// one where the runner restored at least 2,000 tokens; it contributes no rate, only
+// the cached-token count and the first-byte window it observed, because those say
+// what a restore cost without claiming a throughput that has nothing to do with the
+// next call's prefill. Mixing the two into one averaged rate produced a number that
+// described neither box.
 func (p *Pool) ObserveLoad(rec *callRecord) {
 	if rec == nil || rec.Backend == "" {
 		return
@@ -734,12 +737,21 @@ func (p *Pool) ObserveLoad(rec *callRecord) {
 		b.ColdTokS = rate(b.ColdTokS, b.ColdSamples > 0, float64(computed)/denomS)
 		b.ColdSamples++
 	case cached >= 2000:
-		// A restore is priced against what the caller could observe, because the
-		// runner measures no duration for work it skipped: prompt_ms covers the
-		// tokens it evaluated, not the prefix it read back.
-		if ttftS := (rec.TTFTMs - rec.WaitMs) / 1000; ttftS > 0 {
-			b.RestoreTokS = rate(b.RestoreTokS, b.RestoreSamps > 0, float64(cached)/ttftS)
-			b.RestoreSamps++
+		// A restore publishes what was observed and derives no rate. The caller can
+		// see how much of its prompt came back and how long it waited for the first
+		// byte after handoff, and both are worth having; dividing one by the other is
+		// what produced restore_tok_s, a tokens-per-second figure for work whose
+		// duration is set by memory bandwidth rather than by prefill. It read ten to
+		// thirty times ColdTokS while describing a different activity entirely, which
+		// is why it is gone rather than merely re-labelled.
+		//
+		// Both halves move together on one sample, so a window rooter cannot use
+		// (non-positive, because rooter's clock and the runner's disagree at this
+		// scale) contributes neither half.
+		if windowMs := rec.TTFTMs - rec.WaitMs; windowMs > 0 {
+			b.RestoreCachedTok = rate(b.RestoreCachedTok, b.RestoreSamples > 0, float64(cached))
+			b.RestoreTtftMs = rate(b.RestoreTtftMs, b.RestoreSamples > 0, windowMs)
+			b.RestoreSamples++
 		}
 	}
 }

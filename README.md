@@ -352,12 +352,15 @@ Everything under `/rooter/` belongs to rooter; every other path is proxied. If
 - `GET /rooter/backends` also reports **load**, which is a different question from
   health: `inflight`, `inflightBytes`, `maxInflightBytes` and `oldestInflightMs`
   describe the prompt bodies rooter has handed to that box and not yet taken back,
-  `slotsFree` is `concurrency - busy`, and `coldPrefillTokS` / `restoreTokS` are two
-  rates measured from finished calls and never averaged together — the first is
-  tokens per second of evaluating a prompt the runner had never seen, the second is
-  tokens per second of reading back a prefix it had, which is an order of magnitude
-  faster on both boxes here. A box with no cold sample yet reports neither rather
-  than guessing.
+  `slotsFree` is `concurrency - busy`, and `coldPrefillTokS` is the one rate measured
+  from finished calls: tokens per second of evaluating a prompt the runner had never
+  seen, which is what a new prompt gets costed at. A box with no cold sample yet
+  reports no rate rather than guessing. Warm calls publish no rate — deriving one
+  from a cache restore gives a tokens-per-second figure for work whose duration is
+  set by memory bandwidth, not by prefill — but they do publish what they measured:
+  `restoreCachedTok` (how much of the prompt came back out of the KV cache) and
+  `restoreTtftMs` (how long the caller waited for its first byte after handoff), both
+  averaged over `restoreSamples` calls.
   Ask the harder question with `?promptBytes=N` (or `?promptTokens=N`) and each
   measured backend gains `queuedTokens`, `ownTokens`, `estFirstByteFreeMs` and
   `estFirstByteQueuedMs`: what a request of that size would wait for its first byte

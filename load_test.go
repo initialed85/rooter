@@ -206,8 +206,19 @@ func TestAWarmCallDoesNotBendTheColdRate(t *testing.T) {
 	if got, _ := field(t, doc, "restoreSamples"); got != 1 {
 		t.Fatalf("restoreSamples = %v, want 1", doc["restoreSamples"])
 	}
-	if got, _ := field(t, doc, "restoreTokS"); !near(got, 59880/0.05, 0.01) {
-		t.Errorf("restoreTokS = %v, want %v", doc["restoreTokS"], 59880/0.05)
+	// The warm call publishes the two things it measured - the prefix it got back and
+	// the window its caller waited through - and no rate. A tokens-per-second figure
+	// derived from those two is what used to be published here as restoreTokS, and it
+	// read 59,880/0.05 = 1.2M tok/s next to a cold rate of 2,500: not a faster box,
+	// just a different activity priced as though it were the same one.
+	if _, ok := doc["restoreTokS"]; ok {
+		t.Errorf("restoreTokS is published again: a cache restore is not a prefill rate")
+	}
+	if got, _ := field(t, doc, "restoreCachedTok"); !near(got, 59880, 0.01) {
+		t.Errorf("restoreCachedTok = %v, want 59880", got)
+	}
+	if got, _ := field(t, doc, "restoreTtftMs"); !near(got, 50, 0.01) {
+		t.Errorf("restoreTtftMs = %v, want 50", got)
 	}
 
 	// A prompt below the cold threshold is neither: it is a warm call or a small

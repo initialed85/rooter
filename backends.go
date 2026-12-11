@@ -74,14 +74,27 @@ type Backend struct {
 
 	// ColdTokS is an EWMA of prompt_tokens_computed per second of post-handoff time
 	// for calls that were genuinely cold (the runner evaluated most of the prompt).
-	// It is the rate a fresh prompt will be charged at. RestoreTokS is the same for
-	// warm calls, and is one to two orders of magnitude larger: it is the speed of
-	// reading a parked prefix, not of evaluating a new one. Keeping them apart is
-	// the whole point - averaging them would produce a number that describes neither.
-	ColdTokS     float64
-	ColdSamples  int
-	RestoreTokS  float64
-	RestoreSamps int
+	// It is the rate a fresh prompt will be charged at, and it is the only rate rooter
+	// publishes.
+	//
+	// What a warm call says is published as the two things it actually measured, not
+	// as a rate: how much of the prompt came back out of the KV cache, and how long
+	// the caller waited for its first byte after handoff. Deriving a tokens-per-second
+	// figure from those two - which is what the retired restore_tok_s was - produced a
+	// number that described neither kind of work: a warm call's duration is bounded by
+	// memory bandwidth and cache residency rather than by prefill, so its quotient says
+	// nothing about the prompt rooter will evaluate next, and it landed one to two
+	// orders of magnitude away from ColdTokS for that reason alone. Two measurements
+	// that can be read side by side beat one that has to be reverse-engineered.
+	ColdTokS    float64
+	ColdSamples int
+	// RestoreCachedTok is an EWMA of cached_tokens on warm calls, and RestoreTtftMs
+	// an EWMA of the post-handoff first-byte window (ttft_ms - wait_ms) on the same
+	// calls. Both move together, so RestoreSamples counts pairs and never more than
+	// one of the two on its own.
+	RestoreCachedTok float64
+	RestoreTtftMs    float64
+	RestoreSamples   int
 }
 
 // inFlightReq is one body rooter has handed to a backend and not yet taken back.
@@ -162,9 +175,10 @@ func (b *Backend) MarshalJSON() ([]byte, error) {
 		out["coldPrefillTokS"] = round1(b.ColdTokS)
 		out["coldSamples"] = b.ColdSamples
 	}
-	if b.RestoreSamps > 0 {
-		out["restoreTokS"] = round1(b.RestoreTokS)
-		out["restoreSamples"] = b.RestoreSamps
+	if b.RestoreSamples > 0 {
+		out["restoreCachedTok"] = round1(b.RestoreCachedTok)
+		out["restoreTtftMs"] = round1(b.RestoreTtftMs)
+		out["restoreSamples"] = b.RestoreSamples
 	}
 	// The window is published with its source, because "131072" out of a server's own
 	// config and "131072" a models list advertises are different claims. Absent means
